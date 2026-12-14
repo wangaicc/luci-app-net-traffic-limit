@@ -1,0 +1,14 @@
+Package: luci-app-net-traffic-limit
+Version: 1.0.2-1
+Depends: libc, luci-base, nftables, rpcd, uci
+Provides:
+Source: package/luci-app-net-traffic-limit
+Section: luci
+Priority: optional
+Maintainer: local
+Architecture: all
+Installed-Size: 40
+Description: LuCI app for per-device network traffic time control
+
+Conffiles:
+ /etc/config/net-traffic-limit 00000000000000000000000000000000

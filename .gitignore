@@ -1,0 +1,12 @@
+# 构建产物
+build/data/
+build/stage/
+build/*.tar.gz
+
+# 安装包
+*.ipk
+*.tar.gz
+
+# 系统文件
+Thumbs.db
+.DS_Store

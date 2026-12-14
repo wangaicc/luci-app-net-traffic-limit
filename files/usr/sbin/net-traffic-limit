@@ -1,0 +1,416 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+CONF=net-traffic-limit
+TAG=net-traffic-limit
+STATE_DIR=/var/run/net-traffic-limit
+INTERVAL=60
+CNT_TABLE="inet net_tl_counter"
+ACT_TABLE="inet net_tl_active"
+VID_TABLE="inet net_tl_video"
+
+ENABLED=0
+MODE=full
+WEEKDAY_MODE=allow
+THRESHOLD_KB=512
+ON_MIN=90
+OFF_MIN=120
+NIGHT_START=
+NIGHT_END=
+WAN_IF=
+VIDEO_DOMAINS=
+HOSTS=
+
+WAN=
+DOW=0
+NOW=0
+NIGHT_HIT=0
+FORCE_BLOCK=0
+
+log() {
+	logger -t "$TAG" "$*"
+}
+
+to_min() {
+	[ -n "$1" ] || return 0
+	echo "$1" | awk -F: '
+		NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { print ($1 * 60) + $2; f = 1 }
+		END { if (!f) print "" }'
+}
+
+now_min() {
+	date +%H:%M | awk -F: '{ print ($1 * 60) + $2 }'
+}
+
+in_night() {
+	local s e n
+	s=$(to_min "$NIGHT_START")
+	e=$(to_min "$NIGHT_END")
+	[ -n "$s" ] && [ -n "$e" ] || return 1
+	n=$(now_min)
+	if [ "$s" -le "$e" ]; then
+		[ "$n" -ge "$s" ] && [ "$n" -lt "$e" ]
+	else
+		[ "$n" -ge "$s" ] || [ "$n" -lt "$e" ]
+	fi
+}
+
+detect_wan() {
+	local w
+	[ -n "$WAN_IF" ] && { echo "$WAN_IF"; return; }
+	w=$(ip route show default 2>/dev/null | awk '/^default/ { print $5; exit }')
+	[ -n "$w" ] || w=$(uci -q get network.wan.device)
+	[ -n "$w" ] || w=$(uci -q get network.wan.ifname)
+	[ -n "$w" ] || w=wan
+	echo "$w"
+}
+
+load_video_domain() {
+	VIDEO_DOMAINS="$VIDEO_DOMAINS $1"
+}
+
+load_global() {
+	config_get_bool ENABLED "$1" enabled 1
+	config_get MODE "$1" mode full
+	config_get WEEKDAY_MODE "$1" weekday_mode allow
+	config_get THRESHOLD_KB "$1" threshold_kb 512
+	config_get ON_MIN "$1" on_minutes 90
+	config_get OFF_MIN "$1" off_minutes 120
+	config_get NIGHT_START "$1" night_start ""
+	config_get NIGHT_END "$1" night_end ""
+	config_get WAN_IF "$1" wan_if ""
+	VIDEO_DOMAINS=
+	config_list_foreach "$1" video_domain load_video_domain
+}
+
+load_host() {
+	local ip en
+	config_get ip "$1" ip
+	config_get_bool en "$1" enabled 1
+	[ "$en" = "1" ] || return 0
+	[ -n "$ip" ] || return 0
+	HOSTS="$HOSTS $ip"
+}
+
+load_config() {
+	HOSTS=
+	VIDEO_DOMAINS=
+	config_load "$CONF"
+	config_foreach load_global global
+	config_foreach load_host host
+}
+
+ensure_counter_table() {
+	nft list table $CNT_TABLE >/dev/null 2>&1 && return 0
+	nft add table $CNT_TABLE
+	nft add chain $CNT_TABLE forward '{ type filter hook forward priority -1; policy accept; }'
+}
+
+ensure_counter() {
+	local ip="$1"
+	nft list table $CNT_TABLE 2>/dev/null | grep -qF "saddr $ip " || \
+		nft add rule $CNT_TABLE forward ip saddr "$ip" oifname "$WAN" counter
+	nft list table $CNT_TABLE 2>/dev/null | grep -qF "daddr $ip " || \
+		nft add rule $CNT_TABLE forward ip daddr "$ip" iifname "$WAN" counter
+}
+
+counter_bytes() {
+	nft list table $CNT_TABLE 2>/dev/null | awk -v ip="$1" '
+		index($0, "saddr " ip " ") || index($0, "daddr " ip " ") {
+			for (i = 1; i <= NF; i++)
+				if ($i == "bytes") s += $(i + 1)
+		}
+		END { print s + 0 }'
+}
+
+process_host() {
+	local ip="$1" sf state active last block lastb cur inc on_sec off_sec thr
+
+	sf="$STATE_DIR/$ip.state"
+
+	if [ -f "$STATE_DIR/force.$ip" ]; then
+		local keep=0
+		[ -f "$sf" ] && keep=$(sed -n 's/^active_sec=//p' "$sf")
+		[ -n "$keep" ] || keep=0
+		{
+			echo "state=block"
+			echo "active_sec=$keep"
+			echo "last_ts=$NOW"
+			echo "block_start=$NOW"
+			echo "last_bytes=$(counter_bytes "$ip")"
+			echo "forced=1"
+		} > "$sf"
+		printf '%s\n' "$ip"
+		return 0
+	fi
+
+	state=allow
+	active=0
+	last=0
+	block=0
+	lastb=0
+	if [ -f "$sf" ]; then
+		. "$sf"
+		active=${active_sec:-0}
+		last=${last_ts:-0}
+		block=${block_start:-0}
+		lastb=${last_bytes:-0}
+	fi
+
+	cur=$(counter_bytes "$ip")
+
+	on_sec=$((ON_MIN * 60))
+	off_sec=$((OFF_MIN * 60))
+	thr=$((THRESHOLD_KB * 1024))
+	[ "$thr" -gt 0 ] || thr=1
+
+	if [ "$NIGHT_HIT" = "1" ]; then
+		if [ "$state" != "block" ] || [ "$block" -eq 0 ]; then
+			state=block
+			block=$NOW
+			active=0
+		fi
+	elif [ "$DOW" -le 5 ] && [ "$WEEKDAY_MODE" = "block" ]; then
+		[ "$state" = "block" ] || block=$NOW
+		state=block
+		active=0
+	elif [ "$DOW" -le 5 ] && [ "$WEEKDAY_MODE" = "allow" ]; then
+		state=allow
+		active=0
+		block=0
+	elif [ "$DOW" -le 5 ]; then
+		state=skip
+		active=0
+		block=0
+	elif [ "$state" = "block" ]; then
+		if [ $((NOW - block)) -ge "$off_sec" ]; then
+			state=allow
+			active=0
+			block=0
+		fi
+	else
+		if [ "$cur" -ge "$lastb" ]; then
+			inc=$((cur - lastb))
+		else
+			inc=0
+		fi
+		if [ "$inc" -ge "$thr" ] && [ "$last" -gt 0 ] && [ $((NOW - last)) -le $((INTERVAL * 2)) ]; then
+			active=$((active + NOW - last))
+		fi
+		if [ "$active" -ge "$on_sec" ]; then
+			state=block
+			block=$NOW
+			active=0
+		fi
+	fi
+
+	last=$NOW
+	lastb=$cur
+
+	{
+		echo "state=$state"
+		echo "active_sec=$active"
+		echo "last_ts=$last"
+		echo "block_start=$block"
+		echo "last_bytes=$lastb"
+		echo "forced=0"
+	} > "$sf"
+
+	[ "$state" = "block" ] && printf '%s\n' "$ip"
+}
+
+apply_active() {
+	local ip
+	nft delete table $ACT_TABLE 2>/dev/null
+	nft add table $ACT_TABLE
+	nft add chain $ACT_TABLE forward '{ type filter hook forward priority 0; policy accept; }'
+	for ip in $1; do
+		nft add rule $ACT_TABLE forward ip saddr "$ip" oifname "$WAN" drop
+		nft add rule $ACT_TABLE forward ip daddr "$ip" iifname "$WAN" drop
+	done
+}
+
+ensure_video_table() {
+	nft list table $VID_TABLE >/dev/null 2>&1 && return 0
+	nft add table $VID_TABLE
+	nft add set $VID_TABLE vset4 '{ type ipv4_addr; flags timeout; timeout 30m; }'
+	nft add chain $VID_TABLE forward '{ type filter hook forward priority 0; policy accept; }'
+}
+
+apply_video_rules() {
+	local ip
+	ensure_video_table
+	nft flush chain $VID_TABLE forward
+	for ip in $1; do
+		nft add rule $VID_TABLE forward ip saddr "$ip" ip daddr @vset4 counter reject
+	done
+}
+
+dnsmasq_supports_nftset() {
+	dnsmasq --version 2>/dev/null | sed -n 's/.*Compile time options: //p' | tr ' ' '\n' | grep -qx nftset
+}
+
+sync_dnsmasq() {
+	local d sig
+	[ "$MODE" = "video" ] || return 0
+	dnsmasq_supports_nftset || return 1
+	mkdir -p "$STATE_DIR"
+	sig=$(printf '%s' "$VIDEO_DOMAINS" | md5sum | awk '{ print $1 }')
+	[ "$sig" = "$(cat "$STATE_DIR/dnsmasq.sig" 2>/dev/null)" ] && return 0
+
+	uci -q delete dhcp.ntlvideo
+	uci set dhcp.ntlvideo=ipset
+	uci set dhcp.ntlvideo.table='net_tl_video'
+	uci set dhcp.ntlvideo.table_family='inet'
+	uci set dhcp.ntlvideo.family='4'
+	uci add_list dhcp.ntlvideo.name='vset4'
+	for d in $VIDEO_DOMAINS; do
+		[ -n "$d" ] && uci add_list dhcp.ntlvideo.domain="$d"
+	done
+	uci commit dhcp
+	echo "$sig" > "$STATE_DIR/dnsmasq.sig"
+	/etc/init.d/dnsmasq reload
+	log "dnsmasq nftset synced"
+}
+
+unsync_dnsmasq() {
+	[ -f "$STATE_DIR/dnsmasq.sig" ] || return 0
+	uci -q delete dhcp.ntlvideo
+	uci commit dhcp
+	rm -f "$STATE_DIR/dnsmasq.sig"
+	/etc/init.d/dnsmasq reload
+	log "dnsmasq nftset removed"
+}
+
+apply_video() {
+	apply_video_rules "$1"
+	sync_dnsmasq || log "video mode requires dnsmasq-full with nftset"
+}
+
+flush_all() {
+	nft delete table $CNT_TABLE 2>/dev/null
+	nft delete table $ACT_TABLE 2>/dev/null
+}
+
+drop_video_table() {
+	nft delete table $VID_TABLE 2>/dev/null
+}
+
+run_once() {
+	load_config
+
+	if [ "$ENABLED" != "1" ]; then
+		flush_all
+		drop_video_table
+		unsync_dnsmasq
+		return 0
+	fi
+
+	WAN=$(detect_wan)
+	DOW=$(date +%u)
+	NOW=$(date +%s)
+	NIGHT_HIT=0
+	[ "$DOW" -ge 6 ] && in_night && NIGHT_HIT=1
+
+	mkdir -p "$STATE_DIR"
+	ensure_counter_table
+	[ "$MODE" = "video" ] && ensure_video_table
+
+	local ip blocked r
+	blocked=
+	for ip in $HOSTS; do
+		ensure_counter "$ip"
+		r=$(process_host "$ip")
+		[ -n "$r" ] && blocked="$blocked $r"
+	done
+
+	if [ "$MODE" = "video" ]; then
+		nft delete table $ACT_TABLE 2>/dev/null
+		apply_video "$blocked"
+	else
+		drop_video_table
+		unsync_dnsmasq
+		apply_active "$blocked"
+	fi
+
+	log "apply mode=$MODE wan=$WAN dow=$DOW night=$NIGHT_HIT blocked=$blocked"
+}
+
+show_status() {
+	local ip sf state active_sec block_start forced
+	load_config
+	echo "enabled=$ENABLED"
+	echo "mode=$MODE"
+	echo "wan=$(detect_wan)"
+	echo "weekday_mode=$WEEKDAY_MODE"
+	echo "threshold_kb=$THRESHOLD_KB"
+	echo "on_seconds=$((ON_MIN * 60))"
+	echo "off_seconds=$((OFF_MIN * 60))"
+	echo "night_start=$NIGHT_START"
+	echo "night_end=$NIGHT_END"
+	echo "now=$(date +%s)"
+	for ip in $HOSTS; do
+		sf="$STATE_DIR/$ip.state"
+		state=unknown
+		active_sec=0
+		block_start=0
+		forced=0
+		[ -f "$sf" ] && . "$sf"
+		echo "host|$ip|$state|$active_sec|$block_start|${forced:-0}"
+	done
+}
+
+run_daemon() {
+	trap 'flush_all; drop_video_table; exit 0' INT TERM
+	while :; do
+		run_once
+		sleep "$INTERVAL" &
+		wait $!
+	done
+}
+
+case "$1" in
+	run)
+		run_once
+		;;
+	daemon|start)
+		run_daemon
+		;;
+	stop)
+		flush_all
+		drop_video_table
+		unsync_dnsmasq
+		;;
+	status)
+		show_status
+		;;
+	force-block)
+		shift
+		mkdir -p "$STATE_DIR"
+		if [ -n "$1" ]; then
+			echo block > "$STATE_DIR/force.$1"
+		else
+			load_config
+			for ip in $HOSTS; do
+				echo block > "$STATE_DIR/force.$ip"
+			done
+		fi
+		run_once
+		;;
+	reset)
+		shift
+		if [ -n "$1" ]; then
+			rm -f "$STATE_DIR/force.$1"
+			rm -f "$STATE_DIR/$1.state"
+		else
+			rm -f "$STATE_DIR"/force.* 2>/dev/null
+			rm -f "$STATE_DIR"/*.state 2>/dev/null
+		fi
+		run_once
+		;;
+	*)
+		echo "usage: $0 {run|daemon|stop|status|force-block|reset}"
+		exit 1
+		;;
+esac

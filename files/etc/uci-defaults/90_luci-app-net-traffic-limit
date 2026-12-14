@@ -1,0 +1,11 @@
+#!/bin/sh
+
+[ -f /etc/config/net-traffic-limit ] || exit 0
+
+chmod 755 /usr/sbin/net-traffic-limit 2>/dev/null
+chmod 755 /etc/init.d/net-traffic-limit 2>/dev/null
+
+/etc/init.d/net-traffic-limit enable
+/etc/init.d/net-traffic-limit restart
+
+exit 0

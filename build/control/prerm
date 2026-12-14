@@ -1,0 +1,8 @@
+#!/bin/sh
+
+if [ -x /etc/init.d/net-traffic-limit ]; then
+	/etc/init.d/net-traffic-limit stop >/dev/null 2>&1
+	/etc/init.d/net-traffic-limit disable >/dev/null 2>&1
+fi
+
+exit 0

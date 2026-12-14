@@ -1,0 +1,13 @@
+{
+	"admin/services/net-traffic-limit": {
+		"title": "网络时间管控",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "net-traffic-limit/settings"
+		},
+		"depends": {
+			"acl": [ "luci-app-net-traffic-limit" ]
+		}
+	}
+}

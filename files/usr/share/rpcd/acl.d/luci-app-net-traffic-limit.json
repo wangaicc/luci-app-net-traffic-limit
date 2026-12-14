@@ -1,0 +1,17 @@
+{
+	"luci-app-net-traffic-limit": {
+		"description": "Grant access to net-traffic-limit",
+		"read": {
+			"file": {
+				"/usr/sbin/net-traffic-limit": [ "exec" ]
+			},
+			"uci": [ "net-traffic-limit" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/net-traffic-limit": [ "exec" ]
+			},
+			"uci": [ "net-traffic-limit" ]
+		}
+	}
+}
